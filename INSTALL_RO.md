@@ -1,102 +1,60 @@
-# Instalare / Update – v0.2.3 TEST
+# Instalare / actualizare — versiunea 0.2.6
 
-## Ce este nou
+Data pregătirii: 20.10.2026.
 
-- Orice temperatură raportată de Sonoff cât valva este `off` este considerată temperatură anti-îngheț.
-- Valoarea poate fi 7°C, 10°C sau alta; nu mai este hardcodată ca temperatură de lucru.
-- Integrarea învață valoarea anti-îngheț reală pentru fiecare Sonoff.
-- Opțiune nouă:
-  **Afișează pe Moes temperatura anti-îngheț Sonoff când este OPRIT**.
-- `working_target` este salvat persistent și este restaurat la pornire.
-- Temperatura anti-îngheț nu poate suprascrie `working_target`.
+## Corecția inclusă
 
-## Update prin HACS
+Mesajul `OFF visual sync OK: Moes OFF / ...°C` este o confirmare de succes.
+În versiunea 0.2.5 era înregistrat la nivelul WARNING. În 0.2.6 apare numai
+la nivelul DEBUG, când jurnalizarea de depanare este activă.
 
-1. Publică fișierele acestei arhive în repository.
-2. Creează release/tag `v0.2.3`.
-3. În HACS actualizează integrarea la `v0.2.3`.
+Avertismentele privind reîncercările, avertismentele de siguranță și erorile
+reale păstrează nivelurile existente. Nu au fost schimbate comenzile,
+temporizările, logica de sincronizare, memoria persistentă sau configurarea.
+
+## Actualizarea unei instalări existente din această arhivă
+
+1. Fă o copie de siguranță a folderului existent
+   `custom_components/tuya_sonoff_climate_bridge` din configurația Home Assistant.
+2. Dezarhivează pachetul pe calculator.
+3. Copiază folderul `custom_components/tuya_sonoff_climate_bridge` peste folderul
+   cu același nume din configurația Home Assistant. Păstrează structura
+   `custom_components/tuya_sonoff_climate_bridge/manifest.json`.
 4. Repornește Home Assistant.
-5. Intră la integrare → **Configure** și activează opțiunea de sincronizare vizuală dacă o dorești.
+5. Verifică în informațiile integrării că versiunea încărcată este 0.2.6.
 
-## Test recomandat
+Păstrează intrările și zonele configurate. Nu șterge și nu adăuga din nou
+integrarea, termostatele sau valvele. Entitățile selectate, opțiunile și datele
+persistente folosesc aceleași identificatoare și același format.
 
-Pentru prima zonă:
+## HACS
 
-- Moes: `climate.th_dormitor`
-- Sonoff test: `climate.sonoff_a48011e07b`
+Această arhivă locală nu publică automat un release pe GitHub. Actualizarea
+prin HACS devine disponibilă după publicarea fișierelor și a release-ului
+`v0.2.6` în repository. Până atunci, folosește pașii de copiere de mai sus.
 
-Testează în această ordine:
+## Verificare după actualizare
 
-1. HEAT la o temperatură normală.
-2. OFF.
-3. Confirmă că Sonoff raportează frost target.
-4. Dacă opțiunea este activă, confirmă că Moes afișează aceeași valoare în OFF.
-5. Pornește din nou HEAT și confirmă restaurarea `working_target`.
-6. Modifică frost target-ul Sonoff, de exemplu 7°C → 10°C, cât este OFF; confirmă că Moes îl oglindește doar vizual și că la pornire revine temperatura de lucru memorată.
+- La următoarea oprire normală a unei zone configurate, confirmarea
+  `OFF visual sync OK` nu trebuie să mai genereze un avertisment nou.
+- Cu DEBUG activ, confirmarea de succes rămâne disponibilă pentru diagnostic.
+- Mesajele `OFF visual sync retry` și `OFF visual sync FAILED` păstrează
+  nivelurile WARNING, respectiv ERROR.
+- Înregistrările deja existente în jurnal nu sunt șterse de această corecție.
 
+## Validare și conținut
 
-## Fix v0.2.3
+Pachetul este construit din arhiva 0.2.5 furnizată. Comparația surselor și a
+arborilor de sintaxă verifică faptul că singura schimbare în codul executabil
+este nivelul acestui mesaj de succes. Sunt verificate sintaxa Python,
+fișierele JSON, versiunea, hash-urile fișierelor păstrate și integritatea ZIP.
 
-În v0.2.0 exista o problemă de ordine la oprirea inițiată din Sonoff:
-Moes era oprit, dar frost target-ul era încercat prea devreme.
+Pachetul conține exclusiv integrarea și documentația sa. Nu conține automatizări
+personale. Pregătirea locală nu instalează nimic pe Home Assistant și nu
+confirmă funcționarea pe echipamentele reale.
 
-v0.2.3 face explicit:
+## Revenire la versiunea anterioară
 
-1. Sonoff devine OFF.
-2. Moes primește OFF.
-3. Integrarea așteaptă confirmarea că Moes este efectiv OFF.
-4. Abia apoi setează pe Moes frost target-ul Sonoff (7°C, 10°C etc.).
-5. `working_target` rămâne memorat separat și nu este înlocuit cu frost target.
-
-
-## Icon inclus
-
-Arhiva include iconul integrării în două locuri:
-
-- `icon.png` în rădăcina repo-ului
-- `custom_components/tuya_sonoff_climate_bridge/icon.png` în pachetul integrării
-
-
-## Fix v0.2.3
-
-Sincronizarea vizuală OFF este activată implicit.
-
-La oprire:
-1. se păstrează `working_target`;
-2. Moes primește frost target-ul Sonoff;
-3. Moes este trecut în OFF;
-4. integrarea verifică valoarea afișată;
-5. dacă valoarea nu este corectă, retransmite comanda de până la 3 ori.
-
-În Logs:
-- `OFF visual sync OK` = sincronizare reușită;
-- `OFF visual sync FAILED` = Moes/Tuya nu a acceptat valoarea.
-
-Brand inclus exact în structura:
-- `brand/icon.png`
-- `brand/icon@2x.png`
-
-
-## Fix icon v0.2.4
-
-Iconul a fost mutat în locația corectă pentru Home Assistant 2026.3+:
-
-`custom_components/tuya_sonoff_climate_bridge/brand/icon.png`
-
-și:
-
-`custom_components/tuya_sonoff_climate_bridge/brand/icon@2x.png`
-
-După update este necesar restart Home Assistant. Dacă interfața păstrează iconul vechi/placeholder, fă refresh complet al browserului.
-
-
-## Fix v0.2.5
-
-- Mesajul `Bridge started` nu mai apare ca warning/error în Home Assistant Logs.
-- La pornire, integrarea verifică memoria persistentă.
-- Dacă `working_target` este egal cu o temperatură anti-îngheț Sonoff învățată
-  (de exemplu 7°C sau 10°C), valoarea este ștearsă automat.
-- Valoarea contaminată este eliminată și din storage, deci nu reapare după restart.
-- Integrarea NU inventează o temperatură de lucru în locul celei șterse.
-- Următoarea temperatură reală setată pe Moes sau observată valid în Sonoff HEAT
-  devine noul `working_target`.
+Restaurează folderul integrării din copia de siguranță sau din arhiva 0.2.5,
+apoi repornește Home Assistant. Configurarea și formatul datelor persistente
+nu sunt modificate de actualizarea 0.2.6.

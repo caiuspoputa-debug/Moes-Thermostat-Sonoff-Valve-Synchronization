@@ -717,7 +717,7 @@ class ClimateBridgeController:
             if state is not None and state.state == MODE_OFF and not self._different(
                 shown, frost
             ):
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "[%s] OFF visual sync OK: Moes OFF / %s°C",
                     self.zone_name,
                     shown,

@@ -2,6 +2,16 @@
 
 Home Assistant custom integration for safe bidirectional synchronization between a Moes/Tuya thermostat and one or more Sonoff TRVZB radiator valves.
 
+## v0.2.6 — logging correction
+
+- The successful `OFF visual sync OK` confirmation is now logged at DEBUG instead of WARNING.
+- Retry warnings, safety warnings and final failure errors retain their existing levels.
+- Synchronization commands, timing, persistent state and configuration are unchanged from 0.2.5.
+- Update the existing integration files and restart Home Assistant; keep the existing configured zones.
+- See `INSTALL_RO.md` for installation of this local archive. A HACS update requires publication of release `v0.2.6`.
+
+Previous release notes and behavior follow below.
+
 ## v0.2.3
 
 This version adds dynamic frost-target handling and optional visual OFF synchronization.
@@ -64,7 +74,7 @@ For multi-valve zones, the first selected Sonoff valve is used as the preferred 
 ## HACS
 
 1. Add this repository to HACS as a custom **Integration** repository.
-2. Install release `v0.2.3`.
+2. Install release `v0.2.6` once published. For a local ZIP update, follow `INSTALL_RO.md`.
 3. Restart Home Assistant.
 4. Open **Settings → Devices & services → Tuya ↔ Sonoff Climate Bridge**.
 5. Configure one entry per zone.
@@ -87,8 +97,8 @@ working target on screen instead of showing the Sonoff frost value.
 
 ## Project assets
 
-- `icon.png` included in the repository root
-- `custom_components/tuya_sonoff_climate_bridge/icon.png` included inside the integration package
+- `custom_components/tuya_sonoff_climate_bridge/brand/icon.png`
+- `custom_components/tuya_sonoff_climate_bridge/brand/icon@2x.png`
 
 
 ## v0.2.3
