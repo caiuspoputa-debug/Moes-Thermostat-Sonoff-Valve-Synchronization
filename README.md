@@ -2,13 +2,23 @@
 
 Home Assistant custom integration for safe bidirectional synchronization between a Moes/Tuya thermostat and one or more Sonoff TRVZB radiator valves.
 
+## v0.2.7 — keep frost protection separate from heating
+
+A late OFF confirmation from the thermostat could replace a valid heating setting with the displayed frost temperature. The bridge now checks the temperature separately from the mode, even after the 20-second command tracking window expires. A zone last set to 23 °C can display 7 °C while OFF and resume at 23 °C.
+
+- Both directions check the configured frost fallback and the frost values learned for the zone. Earlier values remain protected during the current session to handle delayed reports. The tolerance is 0.05 °C.
+- On a split valve report such as `heat/23 → off/23 → off/7`, the unchanged 23 °C is ignored for frost learning. The actual change to 7 °C supplies the frost value.
+- A known frost temperature is reserved for protection. Other low settings are allowed. If an earlier version already lost the heating setting, select a valid target on Moes or on a Sonoff in HEAT.
+- Existing zones, storage format, confirmation timeouts and retry limits are unchanged. Startup sends no commands.
+
+Run `python -B -m unittest discover -s tests -v` from the repository root to test the controller with simulated Home Assistant states, services, time and storage.
+
 ## v0.2.6 — logging correction
 
 - The successful `OFF visual sync OK` confirmation is now logged at DEBUG instead of WARNING.
 - Retry warnings, safety warnings and final failure errors retain their existing levels.
 - Synchronization commands, timing, persistent state and configuration are unchanged from 0.2.5.
 - Update the existing integration files and restart Home Assistant; keep the existing configured zones.
-- See `INSTALL_RO.md` for installation of this local archive. A HACS update requires publication of release `v0.2.6`.
 
 Previous release notes and behavior follow below.
 
@@ -18,7 +28,7 @@ This version adds dynamic frost-target handling and optional visual OFF synchron
 
 ### New behavior
 
-- **Any Sonoff target reported while that Sonoff is `off` is treated as frost target**, regardless of whether it is 7°C, 10°C or another configured value.
+- A Sonoff temperature update while the valve is `off` supplies its frost setting. See the split-report handling in v0.2.7 above.
 - The frost target is learned dynamically per Sonoff valve and is never accepted as `working_target`.
 - Optional **Mirror Sonoff frost target on Moes while OFF** setting.
 - When visual mirroring is enabled:
@@ -26,7 +36,7 @@ This version adds dynamic frost-target handling and optional visual OFF synchron
   - the real heating target is stored separately;
   - the real target is restored automatically when heating starts.
 - `working_target` and learned frost targets are persisted across Home Assistant restarts.
-- If the user changes the Moes target while OFF, that becomes the next heating target; with visual mirroring enabled, the display then returns to the frost value while remaining OFF.
+- A valid Moes target selected while OFF becomes the next heating target. With visual mirroring enabled, the display then returns to the frost value while remaining OFF.
 
 ## Core safety rule
 
@@ -67,17 +77,17 @@ Each bridge entry has:
 - One Moes/Tuya climate entity
 - One or more Sonoff TRVZB climate entities
 - **Mirror Sonoff frost target on Moes while OFF** (optional)
-- Fallback frost temperature (used only until the real OFF value is learned)
+- Fallback frost temperature (used for display until the real OFF value is learned and always excluded from heating targets)
 
 For multi-valve zones, the first selected Sonoff valve is used as the preferred visual frost source.
 
 ## HACS
 
 1. Add this repository to HACS as a custom **Integration** repository.
-2. Install release `v0.2.6` once published. For a local ZIP update, follow `INSTALL_RO.md`.
+2. Install or update to release `v0.2.7`. See [Romanian update instructions](INSTALL_RO.md).
 3. Restart Home Assistant.
 4. Open **Settings → Devices & services → Tuya ↔ Sonoff Climate Bridge**.
-5. Configure one entry per zone.
+5. Keep existing entries. On first installation, configure one entry per zone.
 
 
 ### v0.2.2 fix

@@ -6,7 +6,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from time import monotonic
-from typing import Any
+from typing import Any, TypeGuard
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, State, callback
@@ -67,9 +67,10 @@ class ClimateBridgeController:
         self._working_target: float | None = None
         self._desired_mode: str | None = None
 
-        # Learned per-valve frost target. Any target seen while a Sonoff is OFF
-        # belongs here and MUST NOT become working_target.
+        # Latest OFF target per valve, plus values known during this session.
+        # An older display confirmation can arrive after a frost setting changes.
         self._frost_targets: dict[str, float] = {}
+        self._known_frost_values: set[float] = {self.frost_temp_fallback}
 
         self._expected_mode: dict[str, _ExpectedValue] = {}
         self._expected_target: dict[str, _ExpectedValue] = {}
@@ -92,20 +93,18 @@ class ClimateBridgeController:
         # Keep every previously learned frost value during migration/cleanup.
         # This lets us invalidate an old contaminated working_target even if the
         # user has since changed Sonoff frost protection from e.g. 7°C to 10°C.
-        known_frost_values: set[float] = {float(self.frost_temp_fallback)}
-
         stored_frost = stored.get("frost_targets")
         if isinstance(stored_frost, dict):
             for entity_id, value in stored_frost.items():
                 if entity_id in self.valves and isinstance(value, (int, float)):
                     frost = float(value)
                     self._frost_targets[entity_id] = frost
-                    known_frost_values.add(frost)
+                    self._known_frost_values.add(frost)
 
         stored_target = stored.get("working_target")
         if isinstance(stored_target, (int, float)):
             candidate = float(stored_target)
-            if self._matches_frost_value(candidate, known_frost_values):
+            if not self._valid_working_target(candidate):
                 _LOGGER.info(
                     "[%s] Clearing contaminated stored working_target=%s because "
                     "it matches a learned/fallback frost target.",
@@ -124,22 +123,20 @@ class ClimateBridgeController:
                 if target is not None:
                     frost = float(target)
                     self._frost_targets[valve] = frost
-                    known_frost_values.add(frost)
+                    self._known_frost_values.add(frost)
 
         # Re-check after live states were learned. This is the important cleanup
         # path for older versions that persisted 7°C/10°C as working_target.
         if (
             self._working_target is not None
-            and self._matches_frost_value(
-                self._working_target, known_frost_values
-            )
+            and not self._valid_working_target(self._working_target)
         ):
             _LOGGER.info(
                 "[%s] Clearing contaminated working_target=%s after learning "
                 "current Sonoff frost target(s)=%s.",
                 self.zone_name,
                 self._working_target,
-                sorted(known_frost_values),
+                sorted(self._known_frost_values),
             )
             self._working_target = None
 
@@ -159,9 +156,7 @@ class ClimateBridgeController:
                             "for a real user target or a valid HEAT target.",
                             self.zone_name,
                         )
-                elif not self._matches_frost_value(
-                    float(target), known_frost_values
-                ):
+                elif self._valid_working_target(target):
                     self._working_target = float(target)
                 else:
                     _LOGGER.info(
@@ -250,14 +245,14 @@ class ClimateBridgeController:
             )
 
         manual_mode = mode_changed and not internal_mode
-        manual_target = target_changed and not internal_target
-
-        # Only a REAL/user Moes target change may redefine working_target.
-        # This prevents our own OFF frost mirror from overwriting the remembered
-        # heating target.
-        if manual_target and new_target is not None:
-            self._working_target = new_target
-            await self._save_state()
+        # Display confirmations can arrive long after EXPECTED_TIMEOUT, even
+        # before the thermostat reports OFF. Filter the target independently
+        # of the mode so a real OFF/HEAT change still takes effect.
+        manual_target = (
+            target_changed
+            and not internal_target
+            and self._valid_working_target(new_target)
+        )
 
         if not manual_mode and not manual_target:
             return
@@ -275,6 +270,8 @@ class ClimateBridgeController:
         )
 
         if new_mode == MODE_OFF:
+            if manual_target:
+                self._working_target = new_target
             self._desired_mode = MODE_OFF
             await self._save_state()
 
@@ -289,19 +286,15 @@ class ClimateBridgeController:
         if new_mode == MODE_HEAT:
             self._desired_mode = MODE_HEAT
 
-            # If Moes was OFF with visual frost mirroring enabled, the target
-            # currently shown on Moes is only frost. Restore the persisted
-            # working target instead of propagating frost as a heating target.
-            if self.mirror_frost_to_moes and old_mode == MODE_OFF and manual_mode:
-                target = self._working_target
-            else:
-                target = (
-                    new_target
-                    if new_target is not None
-                    else self._working_target
-                )
-
-            if target is None:
+            # Also cover reconnects and HEAT reports still showing frost.
+            target = self._working_target
+            if manual_target or (
+                not internal_target
+                and not (self.mirror_frost_to_moes and old_mode == MODE_OFF)
+                and self._valid_working_target(new_target)
+            ):
+                target = new_target
+            if not self._valid_working_target(target):
                 _LOGGER.error(
                     "[%s] Moes HEAT has no usable working_target",
                     self.zone_name,
@@ -349,15 +342,15 @@ class ClimateBridgeController:
                 numeric=True,
             )
 
-        # Core rule v0.2.0:
-        # ANY Sonoff target observed while the valve is OFF is frost state.
-        # Learn it dynamically. Never treat it as working_target.
+        # A valve may report HEAT/23 -> OFF/23 -> OFF/7. Do not learn
+        # the unchanged heating value as frost while waiting for the update.
         if new_mode == MODE_OFF and new_target is not None:
-            if self._different(
-                self._frost_targets.get(entity_id),
-                new_target,
+            if (
+                (target_changed or old_mode not in (MODE_HEAT, MODE_OFF))
+                and self._different(self._frost_targets.get(entity_id), new_target)
             ):
                 self._frost_targets[entity_id] = new_target
+                self._known_frost_values.add(new_target)
                 await self._save_state()
 
             # Visual sync is allowed even for bridge-generated OFF transitions:
@@ -400,9 +393,7 @@ class ClimateBridgeController:
         # as working_target.
         if new_mode == MODE_OFF:
             if manual_mode and old_mode == MODE_HEAT:
-                if old_target is not None and not self._is_frost_target(
-                    entity_id, old_target
-                ):
+                if self._valid_working_target(old_target):
                     self._working_target = old_target
 
             if manual_mode:
@@ -435,20 +426,13 @@ class ClimateBridgeController:
 
         # Manual OFF->HEAT may report HEAT/<frost> for several seconds.
         # Wait for the real restored/new working target before propagating.
-        if manual_mode and not self._valid_sonoff_working_target(
-            entity_id, new_target
-        ):
-            self._schedule_manual_sonoff_start(entity_id)
+        if not self._valid_working_target(new_target):
+            if manual_mode:
+                self._schedule_manual_sonoff_start(entity_id)
             return
 
-        if (
-            (manual_mode or manual_target)
-            and self._valid_sonoff_working_target(entity_id, new_target)
-        ):
-            self._cancel_manual_start(entity_id)
-            await self._propagate_sonoff_heat(
-                entity_id, float(new_target)
-            )
+        self._cancel_manual_start(entity_id)
+        await self._propagate_sonoff_heat(entity_id, new_target)
 
     async def _propagate_sonoff_heat(
         self, source: str, target: float
@@ -482,9 +466,7 @@ class ClimateBridgeController:
                 if state is None or state.state != MODE_HEAT:
                     return
                 target = self._target(state)
-                if self._valid_sonoff_working_target(
-                    entity_id, target
-                ):
+                if self._valid_working_target(target):
                     await self._propagate_sonoff_heat(
                         entity_id, float(target)
                     )
@@ -532,6 +514,8 @@ class ClimateBridgeController:
         self, entity_id: str, target: float
     ) -> None:
         """Safely make a Sonoff HEAT and then set its working target."""
+        if not self._valid_working_target(target):
+            return
         state = self.hass.states.get(entity_id)
         if state is None:
             _LOGGER.error(
@@ -614,9 +598,7 @@ class ClimateBridgeController:
                 state = self.hass.states.get(entity_id)
                 if state is None or state.state != MODE_HEAT:
                     return
-                if self._valid_sonoff_working_target(
-                    entity_id, self._target(state)
-                ):
+                if self._valid_working_target(self._target(state)):
                     break
                 await asyncio.sleep(0.15)
 
@@ -641,6 +623,9 @@ class ClimateBridgeController:
         self, entity_id: str, target: float
     ) -> None:
         """Set Sonoff target only if current mode is confirmed HEAT."""
+        # Another valve may have reported a new frost value during start.
+        if not self._valid_working_target(target):
+            return
         state = self.hass.states.get(entity_id)
         if state is None or state.state != MODE_HEAT:
             _LOGGER.warning(
@@ -679,10 +664,8 @@ class ClimateBridgeController:
             return
 
         current_target = self._target(moes_before)
-        if (
-            current_target is not None
-            and moes_before.state == MODE_HEAT
-            and not self._is_any_known_frost(current_target)
+        if moes_before.state == MODE_HEAT and self._valid_working_target(
+            current_target
         ):
             self._working_target = current_target
             await self._save_state()
@@ -746,28 +729,11 @@ class ClimateBridgeController:
             frost,
         )
 
-    @staticmethod
-    def _matches_frost_value(
-        value: float,
-        frost_values: set[float],
-    ) -> bool:
-        """Return True when value matches any known frost target."""
-        return any(
-            abs(float(value) - float(frost)) <= TARGET_TOLERANCE
-            for frost in frost_values
-        )
-
-    def _is_any_known_frost(self, value: float | None) -> bool:
-        """Return True if value matches any learned Sonoff frost target."""
-        if value is None:
-            return False
-        candidates = [
-            *self._frost_targets.values(),
-            self.frost_temp_fallback,
-        ]
-        return any(
-            abs(float(value) - float(candidate)) <= TARGET_TOLERANCE
-            for candidate in candidates
+    def _valid_working_target(self, value: float | None) -> TypeGuard[float]:
+        """Use the same zone-wide frost check for both directions."""
+        return value is not None and not any(
+            abs(value - frost) <= TARGET_TOLERANCE
+            for frost in self._known_frost_values
         )
 
     async def _set_moes_mode(self, mode: str) -> None:
@@ -811,13 +777,9 @@ class ClimateBridgeController:
         self, preferred_entity: str | None = None
     ) -> float | None:
         """Choose deterministic frost value for Moes visual display."""
-        # Prefer the first configured valve so multi-TRV zones are stable.
+        # Use learned values only. A raw OFF report can still show the last
+        # heating target until the valve sends its separate temperature update.
         for valve in self.valves:
-            state = self.hass.states.get(valve)
-            if state is not None and state.state == MODE_OFF:
-                target = self._target(state)
-                if target is not None:
-                    return target
             if valve in self._frost_targets:
                 return self._frost_targets[valve]
 
@@ -873,25 +835,6 @@ class ClimateBridgeController:
         task = self._manual_start_tasks.pop(entity_id, None)
         if task is not None:
             task.cancel()
-
-    def _is_frost_target(
-        self, entity_id: str, value: float | None
-    ) -> bool:
-        """Return True if value matches this valve's learned OFF/frost target."""
-        if value is None:
-            return False
-        frost = self._frost_targets.get(
-            entity_id, self.frost_temp_fallback
-        )
-        return abs(float(value) - float(frost)) <= TARGET_TOLERANCE
-
-    def _valid_sonoff_working_target(
-        self, entity_id: str, value: float | None
-    ) -> bool:
-        """Return True only for a HEAT target that is not the learned frost value."""
-        return value is not None and not self._is_frost_target(
-            entity_id, value
-        )
 
     @staticmethod
     def _target(state: State | None) -> float | None:
@@ -957,10 +900,13 @@ class ClimateBridgeController:
         return False
 
     async def _save_state(self) -> None:
+        # A newly learned OFF target can invalidate an earlier candidate.
+        if not self._valid_working_target(self._working_target):
+            self._working_target = None
         await self._store.async_save(
             {
                 "working_target": self._working_target,
                 "desired_mode": self._desired_mode,
-                "frost_targets": self._frost_targets,
+                "frost_targets": dict(self._frost_targets),
             }
         )
