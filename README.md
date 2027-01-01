@@ -2,6 +2,17 @@
 
 Home Assistant custom integration for safe bidirectional synchronization between a Moes/Tuya thermostat and one or more Sonoff TRVZB radiator valves.
 
+## v0.2.8 — delayed replies during rapid temperature changes
+
+When you turn the dial through 14.5 °C to 24 °C, the other device can report 14.5 °C several seconds later. While the final confirmation is pending, the bridge recognizes that intermediate value and keeps the selected 24 °C. This works in both directions and separately for each valve.
+
+- A new setting during valve startup takes priority over the earlier restore request.
+- The bridge tracks up to 128 recent intermediate values per device in memory. Each expires 20 seconds after it was sent. Confirming the final target clears the sequence immediately, so you can turn the dial back to a previous setting.
+- A new temperature identified by Home Assistant as a user change, or a temperature outside the pending sequence, takes effect immediately. A physical adjustment to the exact same intermediate value can be indistinguishable from a delayed reply. If no final confirmation arrives and that setting persists, the bridge checks it again at the end of the 20-second window and applies it if still relevant.
+- The last frost display retry now checks for success before logging a failure. The number of retries is unchanged.
+
+Existing zones, entity IDs and stored data use the same format as v0.2.7. The update does not infer a temperature lost before installation.
+
 ## v0.2.7 — keep frost protection separate from heating
 
 A late OFF confirmation from the thermostat could replace a valid heating setting with the displayed frost temperature. The bridge now checks the temperature separately from the mode, even after the 20-second command tracking window expires. A zone last set to 23 °C can display 7 °C while OFF and resume at 23 °C.
@@ -84,7 +95,7 @@ For multi-valve zones, the first selected Sonoff valve is used as the preferred 
 ## HACS
 
 1. Add this repository to HACS as a custom **Integration** repository.
-2. Install or update to release `v0.2.7`. See [Romanian update instructions](INSTALL_RO.md).
+2. Install or update to release `v0.2.8`. See [Romanian update instructions](INSTALL_RO.md).
 3. Restart Home Assistant.
 4. Open **Settings → Devices & services → Tuya ↔ Sonoff Climate Bridge**.
 5. Keep existing entries. On first installation, configure one entry per zone.

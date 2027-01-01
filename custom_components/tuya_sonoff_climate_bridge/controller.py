@@ -24,6 +24,7 @@ from .const import (
     DEFAULT_MIRROR_FROST_TO_MOES,
     DOMAIN,
     EXPECTED_TIMEOUT,
+    MAX_INTERMEDIATE_TARGETS,
     MODE_HEAT,
     MODE_OFF,
     SONOFF_HEAT_CONFIRM_TIMEOUT,
@@ -38,6 +39,15 @@ _LOGGER = logging.getLogger(__name__)
 class _ExpectedValue:
     value: Any
     expires: float
+
+
+@dataclass
+class _TargetBatch:
+    """Unconfirmed writes to one device, with individual expiry times."""
+
+    value: float
+    expires: float
+    earlier: dict[float, float]
 
 
 class ClimateBridgeController:
@@ -73,7 +83,8 @@ class ClimateBridgeController:
         self._known_frost_values: set[float] = {self.frost_temp_fallback}
 
         self._expected_mode: dict[str, _ExpectedValue] = {}
-        self._expected_target: dict[str, _ExpectedValue] = {}
+        self._expected_target: dict[str, _TargetBatch] = {}
+        self._target_rechecks: dict[str, asyncio.Task] = {}
         self._bridge_starting: dict[str, int] = {}
         self._start_generation: dict[str, int] = {
             entity_id: 0 for entity_id in self.valves
@@ -199,8 +210,11 @@ class ClimateBridgeController:
         for task in [
             *self._manual_start_tasks.values(),
             *self._start_tasks.values(),
+            *self._target_rechecks.values(),
         ]:
             task.cancel()
+        self._target_rechecks.clear()
+        self._expected_target.clear()
         self._manual_start_tasks.clear()
         self._start_tasks.clear()
         self._bridge_starting.clear()
@@ -236,13 +250,8 @@ class ClimateBridgeController:
             internal_mode = self._consume_expected(
                 self._expected_mode, new.entity_id, new_mode
             )
-        if target_changed and new_target is not None:
-            internal_target = self._consume_expected(
-                self._expected_target,
-                new.entity_id,
-                new_target,
-                numeric=True,
-            )
+        if mode_changed or target_changed:
+            internal_target = self._target_report(old, new, new_target, target_changed)
 
         manual_mode = mode_changed and not internal_mode
         # Display confirmations can arrive long after EXPECTED_TIMEOUT, even
@@ -305,7 +314,8 @@ class ClimateBridgeController:
             await self._save_state()
 
             # Restore Moes display first if it was showing frost.
-            await self._set_moes_target(target)
+            if self._different(new_target, target):
+                await self._set_moes_target(target)
             await self._set_all_sonoff_heat(target)
             return
 
@@ -320,6 +330,7 @@ class ClimateBridgeController:
     ) -> None:
         """Handle a Sonoff TRVZB change."""
         entity_id = new.entity_id
+        was_intermediate = entity_id in self._target_rechecks
         old_mode = old.state if old is not None else None
         new_mode = new.state
         old_target = self._target(old)
@@ -334,13 +345,8 @@ class ClimateBridgeController:
             internal_mode = self._consume_expected(
                 self._expected_mode, entity_id, new_mode
             )
-        if target_changed and new_target is not None:
-            internal_target = self._consume_expected(
-                self._expected_target,
-                entity_id,
-                new_target,
-                numeric=True,
-            )
+        if mode_changed or target_changed:
+            internal_target = self._target_report(old, new, new_target, target_changed)
 
         # A valve may report HEAT/23 -> OFF/23 -> OFF/7. Do not learn
         # the unchanged heating value as frost while waiting for the update.
@@ -364,7 +370,14 @@ class ClimateBridgeController:
         # restored old target and transient HEAT/frost. The bridge writes its own
         # working_target only after HEAT is confirmed.
         if entity_id in self._bridge_starting:
-            if new_mode == MODE_OFF and mode_changed and not internal_mode:
+            if (
+                new_mode == MODE_OFF and mode_changed and not internal_mode
+            ) or (
+                new_mode == MODE_HEAT
+                and target_changed and not internal_target
+                and self._valid_working_target(new_target)
+                and getattr(getattr(new, "context", None), "user_id", None)
+            ):
                 self._cancel_bridge_start(entity_id)
             else:
                 return
@@ -392,7 +405,7 @@ class ClimateBridgeController:
         # Preserve last HEAT target if available, but NEVER accept an OFF target
         # as working_target.
         if new_mode == MODE_OFF:
-            if manual_mode and old_mode == MODE_HEAT:
+            if manual_mode and old_mode == MODE_HEAT and not was_intermediate:
                 if self._valid_working_target(old_target):
                     self._working_target = old_target
 
@@ -604,7 +617,11 @@ class ClimateBridgeController:
 
             if self._start_generation.get(entity_id) != generation:
                 return
-            if self._desired_mode != MODE_HEAT:
+            # Another dial event may have sent a newer target while this
+            # task was waiting for the valve's remembered temperature.
+            if self._desired_mode != MODE_HEAT or self._different(
+                self._working_target, target
+            ):
                 return
 
             state = self.hass.states.get(entity_id)
@@ -617,7 +634,7 @@ class ClimateBridgeController:
         finally:
             if self._bridge_starting.get(entity_id) == generation:
                 self._bridge_starting.pop(entity_id, None)
-            self._start_tasks.pop(entity_id, None)
+                self._start_tasks.pop(entity_id, None)
 
     async def _set_sonoff_target_if_heat(
         self, entity_id: str, target: float
@@ -638,16 +655,7 @@ class ClimateBridgeController:
             )
             return
 
-        current_target = self._target(state)
-        if not self._different(current_target, target):
-            return
-
-        self._expect(self._expected_target, entity_id, target)
-        await self._call_climate(
-            "set_temperature",
-            entity_id,
-            {"temperature": target},
-        )
+        await self._send_target(state, target)
 
     async def _set_moes_off(self) -> None:
         await self._set_moes_mode(MODE_OFF)
@@ -664,8 +672,10 @@ class ClimateBridgeController:
             return
 
         current_target = self._target(moes_before)
-        if moes_before.state == MODE_HEAT and self._valid_working_target(
-            current_target
+        if (
+            self.thermostat not in self._target_rechecks
+            and moes_before.state == MODE_HEAT
+            and self._valid_working_target(current_target)
         ):
             self._working_target = current_target
             await self._save_state()
@@ -694,7 +704,8 @@ class ClimateBridgeController:
         if self._desired_mode != MODE_OFF:
             return
 
-        for attempt in range(1, 4):
+        # Check the result of the third write too, without an extra retry.
+        for attempt in range(1, 5):
             state = self.hass.states.get(self.thermostat)
             shown = self._target(state)
             if state is not None and state.state == MODE_OFF and not self._different(
@@ -707,6 +718,8 @@ class ClimateBridgeController:
                 )
                 return
 
+            if attempt == 4:
+                break
             _LOGGER.warning(
                 "[%s] OFF visual sync retry %s/3: Moes state=%s target=%s, "
                 "forcing frost=%s°C",
@@ -719,7 +732,6 @@ class ClimateBridgeController:
             await self._set_moes_target(frost)
             await asyncio.sleep(0.60)
 
-        state = self.hass.states.get(self.thermostat)
         _LOGGER.error(
             "[%s] OFF visual sync FAILED after retries: Moes state=%s "
             "target=%s expected_frost=%s",
@@ -751,15 +763,109 @@ class ClimateBridgeController:
         state = self.hass.states.get(self.thermostat)
         if state is None:
             return
-        current = self._target(state)
-        if not self._different(current, target):
+        await self._send_target(state, target)
+
+    async def _send_target(self, state: State, target: float) -> None:
+        """Track the sent sequence before calling HA, which can echo immediately."""
+        entity_id = state.entity_id
+        now = monotonic()
+        pending = self._expected_target.get(entity_id)
+        if pending and pending.expires <= now:
+            pending = None
+        # A dial can return to the displayed value while a different write
+        # is still in flight. Send the final value in that case as well.
+        if not self._different(self._target(state), target) and (
+            pending is None or not self._different(pending.value, target)
+        ):
             return
-        self._expect(self._expected_target, self.thermostat, target)
-        await self._call_climate(
-            "set_temperature",
-            self.thermostat,
-            {"temperature": target},
+
+        self._cancel_target_recheck(entity_id)
+        earlier = {}
+        if (
+            pending and state.state == MODE_HEAT
+            and self._valid_working_target(target)
+            and self._valid_working_target(pending.value)
+        ):
+            earlier = {
+                v: expiry for v, expiry in pending.earlier.items()
+                if expiry > now and self._different(v, target)
+            }
+            if self._different(pending.value, target):
+                earlier[pending.value] = pending.expires
+            if len(earlier) > MAX_INTERMEDIATE_TARGETS:
+                del earlier[min(earlier, key=earlier.__getitem__)]
+        batch = _TargetBatch(target, now + EXPECTED_TIMEOUT, earlier)
+        self._expected_target[entity_id] = batch
+        ok = await self._call_climate(
+            "set_temperature", entity_id, {"temperature": target}
         )
+        if not ok and self._expected_target.get(entity_id) is batch:
+            self._expected_target.pop(entity_id)
+            self._cancel_target_recheck(entity_id)
+
+    def _cancel_target_recheck(self, entity_id: str) -> None:
+        task = self._target_rechecks.pop(entity_id, None)
+        if task is not None:
+            task.cancel()
+
+    def _target_report(
+        self, old: State | None, new: State, value: float | None, changed: bool
+    ) -> bool:
+        """Classify a target report separately from any simultaneous mode change."""
+        entity_id = new.entity_id
+        self._cancel_target_recheck(entity_id)
+        batch = self._expected_target.get(entity_id)
+        if batch is None:
+            return False
+        now = monotonic()
+        if now >= batch.expires or value is None:
+            self._expected_target.pop(entity_id)
+            return False
+        user_id = getattr(getattr(new, "context", None), "user_id", None)
+        if changed and not self._different(batch.value, value):
+            # Close the entire batch so a subsequent dial turn back to an
+            # earlier setting is accepted immediately.
+            self._expected_target.pop(entity_id)
+            return not user_id or not self._different(self._working_target, value)
+        if old is None or old.state != MODE_HEAT or new.state != MODE_HEAT:
+            self._expected_target.pop(entity_id)
+            return False
+        if user_id or not any(
+            expiry > now and not self._different(v, value)
+            for v, expiry in batch.earlier.items()
+        ):
+            batch.earlier.clear()
+            return False
+
+        # A superseded echo must not replace the target or consume the
+        # final acknowledgement. A physical adjustment may look identical.
+        # If it persists when the batch expires, honour the device.
+        self._target_rechecks[entity_id] = self.hass.async_create_task(
+            self._recheck_target(old, new, batch)
+        )
+        return True
+
+    async def _recheck_target(
+        self, old: State, report: State, batch: _TargetBatch
+    ) -> None:
+        entity_id = report.entity_id
+        await asyncio.sleep(max(0.0, batch.expires - monotonic()))
+        if self._expected_target.get(entity_id) is not batch:
+            return
+        self._target_rechecks.pop(entity_id, None)
+        self._expected_target.pop(entity_id)
+        current = self.hass.states.get(entity_id)
+        if (
+            current is None or current.state != MODE_HEAT
+            or self._desired_mode != MODE_HEAT
+            or self._different(self._target(current), self._target(report))
+            or self._different(self._working_target, batch.value)
+        ):
+            return
+        if entity_id == self.thermostat:
+            await self._handle_moes(old, current)
+        else:
+            await self._handle_sonoff(old, current)
 
     async def _mirror_current_frost_to_moes(
         self, preferred_entity: str | None = None
@@ -801,7 +907,7 @@ class ClimateBridgeController:
         service: str,
         entity_id: str,
         extra: dict[str, Any],
-    ) -> None:
+    ) -> bool:
         data = {"entity_id": entity_id, **extra}
         _LOGGER.warning(
             "[%s] climate.%s -> %s data=%s",
@@ -814,6 +920,7 @@ class ClimateBridgeController:
             await self.hass.services.async_call(
                 "climate", service, data, blocking=True
             )
+            return True
         except Exception:
             _LOGGER.exception(
                 "[%s] climate.%s failed for %s",
@@ -821,6 +928,7 @@ class ClimateBridgeController:
                 service,
                 entity_id,
             )
+            return False
 
     def _cancel_bridge_start(self, entity_id: str) -> None:
         self._start_generation[entity_id] = (
@@ -873,8 +981,6 @@ class ClimateBridgeController:
         bucket: dict[str, _ExpectedValue],
         entity_id: str,
         value: Any,
-        *,
-        numeric: bool = False,
     ) -> bool:
         expected = bucket.get(entity_id)
         if expected is None:
@@ -883,18 +989,7 @@ class ClimateBridgeController:
             bucket.pop(entity_id, None)
             return False
 
-        if numeric:
-            try:
-                matches = (
-                    abs(float(expected.value) - float(value))
-                    <= TARGET_TOLERANCE
-                )
-            except (TypeError, ValueError):
-                matches = False
-        else:
-            matches = expected.value == value
-
-        if matches:
+        if expected.value == value:
             bucket.pop(entity_id, None)
             return True
         return False

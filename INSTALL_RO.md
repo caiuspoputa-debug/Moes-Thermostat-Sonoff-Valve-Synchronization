@@ -1,6 +1,25 @@
-# Actualizare la 0.2.7 prin HACS
+# Actualizare la 0.2.8 prin HACS
 
 ## Ce se schimbă
+
+La un reglaj rapid, de exemplu de la 14,5 °C la 24 °C, valva poate confirma
+cu întârziere 14,5 °C. Cât timp așteaptă confirmarea pentru 24 °C, integrarea
+recunoaște valoarea intermediară și păstrează 24 °C. Regula se aplică în ambele
+sensuri, separat pentru fiecare dispozitiv. Un reglaj nou făcut în timpul
+pornirii are prioritate față de temperatura pe care valva urma să o restabilească.
+
+După confirmarea valorii finale poți reveni imediat la o temperatură anterioară.
+O comandă identificată de HA ca venind de la utilizator sau o valoare care nu
+face parte din secvența în curs se aplică imediat.
+
+Dacă rotești fizic butonul exact la o valoare intermediară înainte să sosească
+ultima confirmare, dispozitivul poate raporta același lucru ca la un răspuns
+întârziat. Dacă ultima confirmare lipsește, integrarea verifică din nou valoarea
+la 20 de secunde de la ultima comandă și o preia dacă reglajul persistă și
+încălzirea este activă. După o oprire sau un reglaj nou, verificarea anterioară
+nu poate anula schimbarea.
+
+## Protecția antiîngheț
 
 Termostatul Moes poate confirma cu întârziere temperatura afișată la oprire.
 Integrarea verifică separat modul de funcționare și temperatura, inclusiv după
@@ -20,7 +39,7 @@ valorile antiîngheț anterioare pe durata sesiunii curente.
 ## Instalare
 
 1. Deschide HACS în Home Assistant și caută **Moes Thermostat – Sonoff Valve Synchronization**.
-2. Selectează actualizarea la **v0.2.7** și descarc-o.
+2. Selectează actualizarea la **v0.2.8** și descarc-o.
 3. Repornește Home Assistant.
 4. În **Setări → Dispozitive și servicii**, verifică versiunea integrării **Tuya ↔ Sonoff Climate Bridge**.
 
@@ -28,8 +47,8 @@ Păstrează zonele, entitățile și opțiunile existente. Formatul datelor salv
 rămâne același. La pornirea Home Assistant, integrarea verifică memoria
 și așteaptă următoarea schimbare fără să comande dispozitivele.
 
-Dacă versiunea veche a pierdut deja temperatura de lucru și singura valoare
-salvată este cea antiîngheț, setează o dată temperatura dorită pe Moes sau
+În cazul în care versiunea veche a memorat deja o temperatură greșită,
+setează o dată temperatura dorită pe Moes sau
 pe o valvă Sonoff în modul de încălzire. Integrarea nu poate deduce temperatura
 pierdută.
 
